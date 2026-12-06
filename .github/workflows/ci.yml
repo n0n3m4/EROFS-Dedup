@@ -19,6 +19,7 @@ jobs:
           go-version-file: go.mod
       - name: Build erofs-utils 1.9 (Ubuntu's 1.7.1 predates the 48-bit feature)
         run: |
+          sudo apt-get update -q # stale runner index: 404 on superseded .debs
           sudo apt-get install -y --no-install-recommends autoconf automake libtool pkg-config liblz4-dev liblzma-dev uuid-dev zlib1g-dev
           git clone -q --depth 1 -b v1.9 https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git /tmp/erofs-utils
           cd /tmp/erofs-utils && ./autogen.sh && ./configure --disable-fuse --enable-lzma >/dev/null && make -j"$(nproc)" >/dev/null && sudo make install >/dev/null
