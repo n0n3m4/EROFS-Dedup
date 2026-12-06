@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"io/fs"
 	"maps"
@@ -559,5 +560,101 @@ func checkReindexed(t *testing.T, origPath, newPath string) {
 	}
 	if len(a.recs) != len(b.recs) {
 		t.Errorf("%d recs, want %d", len(b.recs), len(a.recs))
+	}
+}
+
+// TestRepack: -repack stores .gz/.tgz/.xz/.txz decompressed (multi-member gzip,
+// multi-stream/multi-block xz too), dedups them against the plain file, and
+// refuses corrupt input.
+func TestRepack(t *testing.T) {
+	if _, err := exec.LookPath("xz"); err != nil {
+		t.Skip("xz not installed")
+	}
+	dir := t.TempDir()
+	big := sample(rand.New(rand.NewSource(5)))[:6<<20]
+	big[len(big)-1] = 1 // fsck --extract drops a trailing hole (README)
+	gz := func(parts ...[]byte) []byte {
+		var b bytes.Buffer
+		for _, p := range parts { // one gzip member each, like pigz
+			w := gzip.NewWriter(&b)
+			w.Write(p)
+			w.Close()
+		}
+		return b.Bytes()
+	}
+	xz := func(parts ...[]byte) []byte {
+		var b []byte
+		for _, p := range parts { // one xz stream each; -T2 --block-size: several blocks
+			c := exec.Command("xz", "-c", "-0", "-T2", "--block-size=1MiB")
+			c.Stdin = bytes.NewReader(p)
+			b = append(b, must(c.Output())...)
+		}
+		return b
+	}
+	write := func(n string, b []byte) string {
+		p := filepath.Join(dir, n)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	write("d/a.tar.gz", gz(big[:2<<20], big[2<<20:]))
+	write("d/b.tgz", gz(big[:3<<20]))
+	write("d/c.tar.xz", xz(big[:4<<20], big[4<<20:]))
+	write("d/e.txz", xz(big[1<<20:]))
+	write("d/.gz", []byte("x"))
+	write("d/f.xz", xz(nil))
+	plain := write("plain.tar", big)
+	named := write("n.gz", gz(big[2<<20:]))
+
+	img := filepath.Join(dir, "img.erofs")
+	o := testOpts
+	o.index = img + ".idx"
+	o.repack = true
+	if err := run(true, img, o, []string{plain, filepath.Join(dir, "d")}); err != nil {
+		t.Fatal(err)
+	}
+	on := o
+	on.name = "keep.bin" // -name is kept verbatim
+	if err := run(false, img, on, []string{named}); err != nil {
+		t.Fatal(err)
+	}
+
+	idx0 := must(os.ReadFile(o.index))
+	badGz := gz(big[:1<<20])
+	badGz[len(badGz)-5] ^= 1 // ISIZE
+	badXz := xz(big[:1<<20])
+	badXz[len(badXz)/2] ^= 1
+	for n, b := range map[string][]byte{
+		"bad.gz": badGz, "bad.xz": badXz, "trunc.xz": badXz[:len(badXz)/2], "notgz.gz": []byte("plain"),
+	} {
+		if err := run(false, img, o, []string{write(n, b)}); err == nil {
+			t.Errorf("%s accepted", n)
+		}
+	}
+	if !bytes.Equal(must(os.ReadFile(o.index)), idx0) {
+		t.Fatal("a failed add changed the index")
+	}
+	if err := run(false, img, o, nil); err != nil { // the failed adds' tails are dropped
+		t.Fatalf("recommit after failed adds: %v", err)
+	}
+
+	x := must(loadIndex(o.index))
+	if len(x.recs) > len(x.files[0].chunks)+12 { // only chunks around the part boundaries are new
+		t.Errorf("%d unique chunks for a %d-chunk file: repacked files didn't dedup", len(x.recs), len(x.files[0].chunks))
+	}
+	if _, err := exec.LookPath("fsck.erofs"); err != nil {
+		t.Skip("fsck.erofs not installed; image not verified")
+	}
+	out := filepath.Join(dir, "out")
+	fsck(t, img, out)
+	for n, want := range map[string][]byte{
+		"plain.tar": big, "d/a.tar": big, "d/b.tar": big[:3<<20], "d/c.tar": big, "d/e.tar": big[1<<20:],
+		"d/.gz": []byte("x"), "d/f": {}, "keep.bin": big[2<<20:],
+	} {
+		if got, err := os.ReadFile(filepath.Join(out, n)); err != nil || !bytes.Equal(got, want) {
+			t.Errorf("%s: %v, %d bytes, want %d", n, err, len(got), len(want))
+		}
 	}
 }

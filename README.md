@@ -24,14 +24,24 @@ FILE can be a regular file, a block device or a directory. Options go **before**
   are <= 255 bytes, no `..`.
 * Every path must be new, except directories, which merge (adding into an existing
   `/2026-10/` is fine). Any collision is refused before anything is written.
+* `-repack` decompresses `.gz`/`.xz` inputs while reading and stores the result:
+  `X.gz`/`X.xz` -> `X`, `X.tgz`/`X.txz` -> `X.tar` (also inside directory FILEs; `-name`
+  is used verbatim). Compressed tarballs don't dedup, the tars inside them do. Multi-member
+  gzip (pigz) and multi-stream xz work; xz decodes with `-j` threads (multi-block files
+  only). A corrupt or truncated input fails the `add` before anything is committed.
 * Directories are 0755 root:root with the source's mtime (commit time for ones created by
   `-name`); files are 0644 root:root with the source's mtime.
 `-j N` workers, `-chunk-min/-chunk-avg/-chunk-max` (256K/512K/983040),
 `-lzma-preset 0..9`, `-lzma-extreme`, `-lzma-dict` (1 MiB; presets 6..9 are
-equivalent with this dict), `-name`, `-uuid`, `-label`, `-index`.
+equivalent with this dict), `-name`, `-repack`, `-uuid`, `-label`, `-index`.
 
 Build: `go build` (Go 1.24, cgo). Links against the system `liblzma.so.5`
 (xz >= 5.4); headers are vendored in `third_party/lzma` (0BSD), no `-dev` package needed.
+
+Windows: `erofs-dedup.exe` from CI (one static exe, Windows 10+). Build it with MSYS2
+UCRT64 (`mingw-w64-ucrt-x86_64-gcc`, `mingw-w64-ucrt-x86_64-xz`) and
+`CGO_ENABLED=1 go build -ldflags=-extldflags=-static`. Files and directories only: raw disks
+(`\\.\PhysicalDriveN`) aren't supported as FILE. The image is locked exclusively while in use.
 
 ## How it works
 

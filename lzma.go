@@ -2,7 +2,9 @@ package main
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/third_party/lzma
-#cgo LDFLAGS: -l:liblzma.so.5
+#cgo !windows LDFLAGS: -l:liblzma.so.5
+#cgo windows CFLAGS: -DLZMA_API_STATIC
+#cgo windows LDFLAGS: -l:liblzma.a
 #include <stdlib.h>
 #include <lzma.h>
 
@@ -32,11 +34,33 @@ static lzma_ret mlz_dec(const uint8_t *in, size_t inlen, uint8_t *out, size_t ou
 	lzma_end(&s);
 	return r;
 }
+
+// .xz input (-repack): multi-threaded, concatenated streams like xz -d.
+static lzma_ret xz_init(lzma_stream *s, uint32_t threads) {
+	lzma_mt mt = {0};
+	mt.flags = LZMA_CONCATENATED;
+	mt.threads = threads;
+	mt.memlimit_threading = lzma_physmem() / 4;
+	mt.memlimit_stop = UINT64_MAX;
+	return lzma_stream_decoder_mt(s, &mt);
+}
+
+static lzma_ret xz_code(lzma_stream *s, const uint8_t *in, size_t inlen, size_t *inused,
+		uint8_t *out, size_t outlen, size_t *outused, int finish) {
+	s->next_in = in; s->avail_in = inlen;
+	s->next_out = out; s->avail_out = outlen;
+	lzma_ret r = lzma_code(s, finish ? LZMA_FINISH : LZMA_RUN);
+	*inused = inlen - s->avail_in; *outused = outlen - s->avail_out;
+	s->next_in = NULL; s->next_out = NULL;
+	return r;
+}
 */
 import "C"
 
 import (
+	"errors"
 	"fmt"
+	"io"
 	"unsafe"
 )
 
@@ -90,4 +114,71 @@ func decompress(src []byte, ulen, dict int) ([]byte, error) {
 		return nil, fmt.Errorf("lzma decoder error %d", int(r))
 	}
 	return out, nil
+}
+
+// xzReader decompresses an .xz stream (xz -d semantics: checks verified,
+// concatenated streams and stream padding accepted).
+type xzReader struct {
+	s        *C.lzma_stream
+	r        io.Reader
+	buf, in  []byte
+	eof, end bool
+}
+
+func newXZReader(r io.Reader, threads int) (*xzReader, error) {
+	z := &xzReader{s: (*C.lzma_stream)(C.calloc(1, C.sizeof_lzma_stream)), r: r, buf: make([]byte, 1<<20)}
+	if ret := C.xz_init(z.s, C.uint32_t(threads)); ret != C.LZMA_OK {
+		z.Close()
+		return nil, fmt.Errorf("xz decoder init error %d", int(ret))
+	}
+	return z, nil
+}
+
+func (z *xzReader) Read(p []byte) (int, error) {
+	if z.end {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	for {
+		if len(z.in) == 0 && !z.eof {
+			n, err := z.r.Read(z.buf)
+			z.in = z.buf[:n]
+			if err == io.EOF {
+				z.eof = true
+			} else if err != nil {
+				return 0, err
+			}
+		}
+		var in *C.uint8_t
+		if len(z.in) > 0 {
+			in = (*C.uint8_t)(unsafe.Pointer(&z.in[0]))
+		}
+		var nin, nout C.size_t
+		finish := C.int(0)
+		if z.eof && len(z.in) == 0 {
+			finish = 1
+		}
+		ret := C.xz_code(z.s, in, C.size_t(len(z.in)), &nin,
+			(*C.uint8_t)(unsafe.Pointer(&p[0])), C.size_t(len(p)), &nout, finish)
+		z.in = z.in[nin:]
+		switch {
+		case ret == C.LZMA_STREAM_END:
+			z.end = true
+		case ret == C.LZMA_BUF_ERROR && finish == 1:
+			return int(nout), errors.New("xz: truncated input")
+		case ret != C.LZMA_OK:
+			return int(nout), fmt.Errorf("xz decoder error %d", int(ret))
+		}
+		if nout > 0 || z.end {
+			return int(nout), nil
+		}
+	}
+}
+
+func (z *xzReader) Close() error {
+	C.lzma_end(z.s)
+	C.free(unsafe.Pointer(z.s))
+	return nil
 }

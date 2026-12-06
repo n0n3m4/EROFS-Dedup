@@ -12,7 +12,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -30,7 +29,7 @@ func reindex(imgPath, idxPath string, jobs int) error {
 		return err
 	}
 	defer img.Close()
-	if err := syscall.Flock(int(img.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+	if err := lockFile(img, false); err != nil {
 		return fmt.Errorf("%s is in use: %w", imgPath, err)
 	}
 	read := func(off uint64, n int) ([]byte, error) {

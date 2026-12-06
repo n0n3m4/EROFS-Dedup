@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 )
@@ -214,6 +215,9 @@ func (x *index) save(path string) error {
 	}
 	if err := os.Rename(tmp.Name(), path); err != nil {
 		return err
+	}
+	if runtime.GOOS == "windows" {
+		return nil // no directory fsync there; NTFS journals the rename
 	}
 	d, err := os.Open(filepath.Dir(path))
 	if err != nil {

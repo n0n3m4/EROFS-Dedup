@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,7 +22,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 )
 
@@ -30,7 +30,8 @@ const usage = `usage:
   erofs-dedup add    IMAGE [opts] [FILE...] append files, dedup against the image
                                             (no FILE: just recommit metadata)
   FILE: regular file or block device -> /NAME; directory d -> /d/... (recursive, like cp -r;
-  "." -> /); -name PATH puts the single FILE (or a directory's contents) at /PATH
+  "." -> /); -name PATH puts the single FILE (or a directory's contents) at /PATH;
+  -repack stores X.gz/X.xz decompressed as X, X.tgz/X.txz as X.tar (so tarballs dedup)
   erofs-dedup ls     IMAGE [--index PATH]   list files and how much they share
   erofs-dedup reindex IMAGE [--index PATH] [-j N]  rebuild a lost sidecar index from the image
   erofs-dedup fixsb   IMAGE [-index PATH]  restore block 0 from the superblock copy at the end
@@ -48,6 +49,7 @@ type opts struct {
 	index         string
 	name          string
 	noSB          bool // fixsb fallback: accept an image without a valid superblock
+	repack        bool
 }
 
 func main() {
@@ -69,6 +71,7 @@ func main() {
 	fs.StringVar(&o.label, "label", "", "volume label, <= 16 bytes (create only)")
 	fs.StringVar(&o.index, "index", "", "sidecar index path (default IMAGE.idx)")
 	fs.StringVar(&o.name, "name", "", "path inside the image, e.g. 2026-10/sda.img (single FILE only)")
+	fs.BoolVar(&o.repack, "repack", false, "store .gz/.tgz/.xz/.txz files decompressed (as NAME / NAME.tar)")
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usage); fs.PrintDefaults() }
 	fs.Parse(os.Args[3:])
 	explicitIndex := o.index != ""
@@ -136,7 +139,7 @@ func run(create bool, imgPath string, o opts, paths []string) error {
 	} else if x, err = loadIndex(o.index); err != nil {
 		return err
 	}
-	todos, implicit, err := plan(x, o.name, paths)
+	todos, implicit, err := plan(x, o.name, o.repack, paths)
 	if err != nil {
 		return err
 	}
@@ -151,7 +154,7 @@ func run(create bool, imgPath string, o opts, paths []string) error {
 		return err
 	}
 	defer img.Close()
-	if err := syscall.Flock(int(img.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(img, true); err != nil {
 		return fmt.Errorf("%s is in use: %w", imgPath, err)
 	}
 	if !create {
@@ -169,7 +172,7 @@ func run(create bool, imgPath string, o opts, paths []string) error {
 	x.dict = max(x.dict, uint32(o.dict))
 
 	for _, t := range todos {
-		if err := addFile(img, x, o, t.src, t.name); err != nil {
+		if err := addFile(img, x, o, t); err != nil {
 			return fmt.Errorf("%s: %w", t.src, err)
 		}
 	}
@@ -205,13 +208,28 @@ func run(create bool, imgPath string, o opts, paths []string) error {
 	return img.Sync()
 }
 
-type todo struct{ src, name string }
+type todo struct {
+	src, name string
+	codec     string // "gz", "xz" or "" (stored as is)
+}
+
+// repackName maps NAME.gz/.xz to NAME and NAME.tgz/.txz to NAME.tar.
+func repackName(p string) (string, string) {
+	for _, s := range []struct{ ext, repl, codec string }{
+		{".tgz", ".tar", "gz"}, {".txz", ".tar", "xz"}, {".gz", "", "gz"}, {".xz", "", "xz"},
+	} {
+		if b, ok := strings.CutSuffix(p, s.ext); ok && !strings.HasSuffix(b, "/") && b != "" {
+			return b + s.repl, s.codec
+		}
+	}
+	return p, ""
+}
 
 // plan maps the FILE arguments to paths inside the image and adds their
 // directories to x.dirs, except the ones -name creates implicitly (returned,
 // they get the commit time). It writes nothing, so a collision with anything
 // already in the image (or planned) fails before any data is appended.
-func plan(x *index, name string, paths []string) (todos []todo, implicit []string, err error) {
+func plan(x *index, name string, repack bool, paths []string) (todos []todo, implicit []string, err error) {
 	isDir := map[string]bool{"": true} // every path in the image; "" is the root
 	for _, d := range x.dirs {
 		isDir[d.path] = true
@@ -260,10 +278,18 @@ func plan(x *index, name string, paths []string) (todos []todo, implicit []strin
 			}
 		}
 		if !st.IsDir() {
+			codec := ""
+			if repack {
+				var renamed string
+				renamed, codec = repackName(filepath.Base(p))
+				if name == "" {
+					dst = renamed
+				}
+			}
 			if err := place(dst, false, time.Time{}); err != nil {
 				return nil, nil, err
 			}
-			todos = append(todos, todo{p, dst})
+			todos = append(todos, todo{p, dst, codec})
 			continue
 		}
 		root, err := filepath.EvalSymlinks(p) // WalkDir doesn't follow a symlinked root
@@ -289,7 +315,11 @@ func plan(x *index, name string, paths []string) (todos []todo, implicit []strin
 				}
 				return place(q, true, info.ModTime())
 			case d.Type().IsRegular():
-				todos = append(todos, todo{sp, q})
+				codec := ""
+				if repack {
+					q, codec = repackName(q)
+				}
+				todos = append(todos, todo{sp, q, codec})
 				return place(q, false, time.Time{})
 			}
 			fmt.Fprintf(os.Stderr, "erofs-dedup: skipping %s: not a regular file or directory\n", sp)
@@ -396,7 +426,7 @@ func restoreSB(imgPath string) error {
 		return err
 	}
 	defer img.Close()
-	if err := syscall.Flock(int(img.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	if err := lockFile(img, true); err != nil {
 		return fmt.Errorf("%s is in use: %w", imgPath, err)
 	}
 	st, err := img.Stat()
@@ -436,8 +466,11 @@ type result struct {
 }
 
 // addFile streams one file through CDC -> hash/dedup/compress -> append.
-func addFile(img *os.File, x *index, o opts, path, name string) error {
-	src, err := os.Open(path)
+// With t.codec the file is decompressed on the way in (its size is then only
+// known at the end; gzip/xz verify their own checksums).
+func addFile(img *os.File, x *index, o opts, t todo) error {
+	name := t.name
+	src, err := os.Open(t.src)
 	if err != nil {
 		return err
 	}
@@ -452,6 +485,22 @@ func addFile(img *os.File, x *index, o opts, path, name string) error {
 	}
 	if _, err := src.Seek(0, io.SeekStart); err != nil {
 		return err
+	}
+	var in io.Reader = src
+	switch t.codec {
+	case "gz":
+		zr, err := gzip.NewReader(src)
+		if err != nil {
+			return err
+		}
+		in, size = zr, -1
+	case "xz":
+		zr, err := newXZReader(src, o.jobs)
+		if err != nil {
+			return err
+		}
+		defer zr.Close() // after the reader goroutine: addFile waits for it below
+		in, size = zr, -1
 	}
 	mt := st.ModTime()
 	fl := file{name: name, mtime: mt.Unix(), nsec: uint32(mt.Nanosecond())}
@@ -486,7 +535,7 @@ func addFile(img *os.File, x *index, o opts, path, name string) error {
 
 	go func() {
 		defer close(jobs)
-		err := split(src, o.min, o.avg, o.max, func(c []byte) error {
+		err := split(in, o.min, o.avg, o.max, func(c []byte) error {
 			if failed.Load() {
 				return errors.New("aborted")
 			}
@@ -577,8 +626,12 @@ func addFile(img *os.File, x *index, o opts, path, name string) error {
 	mb := func(n int64) float64 { return float64(n) / (1 << 20) }
 	status := func() string {
 		secs := time.Since(start).Seconds()
-		return fmt.Sprintf("%s: read %.0f/%.0f MiB, dedup %.0f MiB, new %.0f MiB -> %.0f MiB stored, %.0f MiB/s",
-			name, mb(nRead.Load()), mb(size), mb(nHit.Load()), mb(nNew.Load()), mb(nOut.Load()), mb(nRead.Load())/secs)
+		total := "?"
+		if size >= 0 {
+			total = fmt.Sprintf("%.0f", mb(size))
+		}
+		return fmt.Sprintf("%s: read %.0f/%s MiB, dedup %.0f MiB, new %.0f MiB -> %.0f MiB stored, %.0f MiB/s",
+			name, mb(nRead.Load()), total, mb(nHit.Load()), mb(nNew.Load()), mb(nOut.Load()), mb(nRead.Load())/secs)
 	}
 	tick := time.NewTicker(2 * time.Second)
 	go func() {
@@ -598,7 +651,9 @@ loop:
 	if firstErr != nil {
 		return firstErr
 	}
-	if nRead.Load() != size {
+	if size < 0 {
+		size = nRead.Load()
+	} else if nRead.Load() != size {
 		return fmt.Errorf("read %d bytes, expected %d (file changed while reading?)", nRead.Load(), size)
 	}
 	fl.size = uint64(size)

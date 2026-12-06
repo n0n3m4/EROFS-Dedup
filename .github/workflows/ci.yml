@@ -35,3 +35,35 @@ jobs:
         with:
           files: erofs-dedup
           generate_release_notes: true
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: msys2/setup-msys2@v2 # gcc + static liblzma for cgo; xz for TestRepack
+        with:
+          msystem: UCRT64
+          path-type: inherit
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-xz
+      - run: go vet ./...
+        env: { CGO_ENABLED: 1 }
+      - run: go test -race -count=1 ./... # no fsck.erofs here: image checks skip
+        env: { CGO_ENABLED: 1 }
+      - run: |
+          go build -trimpath -ldflags='-s -extldflags=-static' -o erofs-dedup.exe .
+          objdump -p erofs-dedup.exe | grep 'DLL Name'
+        env: { CGO_ENABLED: 1 }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: erofs-dedup-windows-amd64
+          path: erofs-dedup.exe
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: erofs-dedup.exe
